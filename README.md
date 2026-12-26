@@ -88,7 +88,7 @@ make build
 
 ## 最新适配
 
-- `WeChat.app (4.1.15 / 270135)` 当前最新（另支持 270100 / 270098）
+- `WeChat.app (4.2.2 / 270861)` 当前最新（另支持 270135 / 270100 / 270098）
 - 历史版本下载：https://github.com/canc3s/wechat-versions/releases
 
 ## 撤回提示增强

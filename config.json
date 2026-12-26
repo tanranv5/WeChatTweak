@@ -1349,5 +1349,95 @@
         "binary": "Contents/Resources/wechat.dylib"
       }
     ]
+  },
+  {
+    "version": "270861",
+    "targets": [
+      {
+        "identifier": "wcdyIntegrityBypass",
+        "entries": [
+          {
+            "arch": "x86_64",
+            "addr": "141A6B",
+            "asm": "E93200000090",
+            "expected": "0f8431000000"
+          }
+        ],
+        "binary": "Contents/Frameworks/ld/libwxld.dylib"
+      },
+      {
+        "identifier": "revoke",
+        "entries": [
+          {
+            "arch": "x86_64",
+            "addr": "510CC50",
+            "asm": "B801000000C3",
+            "expected": "554889e5"
+          }
+        ],
+        "binary": "Contents/Resources/wechat.dylib"
+      },
+      {
+        "identifier": "multiInstance",
+        "entries": [
+          {
+            "arch": "x86_64",
+            "addr": "291468",
+            "asm": "909090909090",
+            "sig": "0f84ec060000e8????????",
+            "expected": "0f84ec060000"
+          }
+        ],
+        "binary": "Contents/Resources/wechat.dylib"
+      },
+      {
+        "identifier": "blockUpdate",
+        "entries": [
+          {
+            "arch": "x86_64",
+            "addr": "F02C0",
+            "asm": "C3",
+            "sig": "554889e54157415641554154534881ecc80100004989fe488b05????????488b00488945d0bf02000000",
+            "expected": "554889e5"
+          },
+          {
+            "arch": "x86_64",
+            "addr": "F1BF0",
+            "asm": "C3",
+            "sig": "554889e54156534883ec3089d34989fe48be00c817a804000000",
+            "expected": "554889e5"
+          },
+          {
+            "arch": "x86_64",
+            "addr": "F1600",
+            "asm": "C3",
+            "sig": "554889e54157415641554154534881ec680100004889fb488b05????????488b00488945d00f2805????????",
+            "expected": "554889e5"
+          },
+          {
+            "arch": "x86_64",
+            "addr": "F45D0",
+            "asm": "C3",
+            "sig": "554889e54156534881ec500100004889d7488b05????????",
+            "expected": "554889e5"
+          },
+          {
+            "arch": "x86_64",
+            "addr": "F1A40",
+            "asm": "C3",
+            "sig": "554889e54156534881ec500100004889fb488b05????????488b00488945e8bf02000000e8????????85c00f84c9000000488dbd48ffffffe8????????f68548ffffff017409488b9558ffffffeb07488d9549ffffff48c744240800000000c7042400000000488d0d????????4c8d05????????488dbdb8feffffbe0200000041b945010000",
+            "expected": "554889e5"
+          },
+          {
+            "arch": "x86_64",
+            "addr": "F1E50",
+            "asm": "C3",
+            "sig": "554889e5415741564155415453504189d64889fb488b35????????",
+            "expected": "554889e5"
+          }
+        ],
+        "binary": "Contents/Resources/wechat.dylib"
+      }
+    ]
   }
 ]

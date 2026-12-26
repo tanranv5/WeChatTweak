@@ -1,6 +1,6 @@
 //  wxrevoketip.mm — 微信撤回提示增强（x86_64 运行时组件，阶段 A）
 //
-//  目标版本：WeChat 4.1.15 / CFBundleVersion 270098（x86_64 切片）
+//  目标版本：WeChat 4.1.15 (270098/270135) 与 4.2.2 (270861)（x86_64 切片）
 //  目标二进制：Contents/Resources/wechat.dylib（__TEXT vmaddr=0，故 VA == 切片内文件偏移）
 //
 //  原理
@@ -11,10 +11,10 @@
 //        if (al==0 || flag==1) -> sub_537EF30(msg, &replaceMsg)  执行撤回
 //        else                  -> return 1                        静默防撤回
 //
-//    本组件在 parser 入口下 inline hook（VA：270100 = 0x537DCD0，270098 = 0x537DAD0；
-//    下方反汇编片段取自 270098，两版函数体一致、仅整体位移 +0x200）：
-//      · 入口 13 字节序言整体替换为  movabs rax,<wrapper> ; jmp rax ; nop
-//      · 原序言拷进 trampoline，尾部  FF 25 rel32 + 绝对地址  跳回 entry+13
+//    本组件在 parser 入口下 inline hook（4.1.x: 0x537DCD0/0x537DAD0；4.2.2: 0x510CC50）：
+//      · 入口序言整体替换为 movabs rax,<wrapper> ; jmp rax ; nop
+//        （4.1.x 13B；4.2.2 11B 序言 + 7B sub rsp 共 18B，trampoline 搬走完整指令）
+//      · 原序言拷进 trampoline，尾部  FF 25 rel32 + 绝对地址  跳回 entry+N
 //      · wrapper 调用原函数后，按开关给 msg+0x1D0（提示文案 std::string）加标记
 //
 //  兼容静态补丁：如果磁盘上的 parser 已被 config.json 的 revoke 目标改成
@@ -50,6 +50,12 @@
 static const uintptr_t kParserVA      = 0x537DCD0;   // 撤回 parser 入口 VA（270100 兜底）
 static const uintptr_t kFinalizerVA   = 0x530CBF0;   // message.cc finalizer（270100 兜底）
 static const size_t    kPrologueLen   = 13;          // 被覆盖的序言长度
+// 4.2.2 / 270861：parser 序言少了 push r13，变成 11 字节；finalizer 仍是 13 字节。
+static const uintptr_t kParserVA_270861      = 0x510CC50;
+static const uintptr_t kFinalizerVA_270861   = 0x50AB2F0;
+// 11 字节序言 + 紧随的 sub rsp,0x2a0（7 字节）。inline hook 的 movabs+jmp 需要 12 字节，
+// 不能只覆盖 11 字节，所以把整条 sub rsp 一起搬进 trampoline；18 字节是完整指令边界。
+static const size_t    kParserPrologueLenV2  = 18;
 static const char*     kImageNeedle   = "wechat.dylib";
 
 // ---- 运行时可覆盖项（环境变量，换版救急用，优先级高于特征码/硬编码）----
@@ -64,6 +70,16 @@ static size_t    g_offNewMsgId     = 0x1C8;   // parser msg: u64 newmsgid
 static size_t    g_offReplaceMsg   = 0x1D0;   // parser msg: std::string 提示文案
 static size_t    g_offSession      = 0x18;    // finalizer a1: std::string 会话 wxid
 static size_t    g_offContent      = 0x130;   // finalizer a1: std::string 原文
+static bool      g_offContentFromEnv = false;
+
+// 4.2.2 起 parser 序言为 11 字节（无 push r13）+ sub rsp,0x2a0；finalizer 序言仍是 13 字节。
+// 运行时按入口字节选择对应序言，兼容 4.1.x 与 4.2.x。
+static const uint8_t kParserPrologueV2[kParserPrologueLenV2] = {
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53,
+    0x48, 0x81, 0xec, 0xa0, 0x02, 0x00, 0x00
+};
+static size_t         g_parserPrologueLen = kPrologueLen;
+static const uint8_t* g_parserPrologue    = nullptr;   // 在 detect_parser_layout 中初始化
 
 // 原始序言（来自 original/wechat-270098.dylib）
 static const uint8_t kPrologue[kPrologueLen] = {
@@ -169,6 +185,9 @@ static void load_config(void) {
     envSize("WXRT_OFF_NEWMSGID",   &g_offNewMsgId);
     envSize("WXRT_OFF_REPLACEMSG", &g_offReplaceMsg);
     envSize("WXRT_OFF_SESSION",    &g_offSession);
+    if (const char* v = getenv("WXRT_OFF_CONTENT")) {
+        if (v[0]) g_offContentFromEnv = true;
+    }
     envSize("WXRT_OFF_CONTENT",    &g_offContent);
 }
 
@@ -583,18 +602,18 @@ static bool wrapper(void* msg, void* in, void* flagOut) {
 }
 
 
-// 通用 13 字节序言 inline hook 安装器（两个 hook 共用）
+// 通用 inline hook 安装器（两个 hook 共用；序言长度由调用方指定，4.2.x parser 为 11 字节）
 static bool install_inline_hook(uint8_t* entry, void* wrapperFn, void** outTrampoline,
-                                const uint8_t* expectPrologue, const char* tag) {
-    if (!readable(entry, kPrologueLen)) return false;
-    if (memcmp(entry, expectPrologue, kPrologueLen) != 0) {
+                                const uint8_t* expectPrologue, size_t prologueLen, const char* tag) {
+    if (!readable(entry, prologueLen)) return false;
+    if (memcmp(entry, expectPrologue, prologueLen) != 0) {
         logline("%s 序言不匹配 @ %p：%02x %02x %02x %02x %02x %02x ...，跳过",
                 tag, entry, entry[0], entry[1], entry[2], entry[3], entry[4], entry[5]);
         return false;
     }
     long pageSize = sysconf(_SC_PAGESIZE);
     uintptr_t pageStart = reinterpret_cast<uintptr_t>(entry) & ~(uintptr_t)(pageSize - 1);
-    uintptr_t pageEnd   = (reinterpret_cast<uintptr_t>(entry) + kPrologueLen + pageSize - 1)
+    uintptr_t pageEnd   = (reinterpret_cast<uintptr_t>(entry) + prologueLen + pageSize - 1)
                           & ~(uintptr_t)(pageSize - 1);
     if (mprotect(reinterpret_cast<void*>(pageStart), pageEnd - pageStart,
                  PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
@@ -608,22 +627,23 @@ static bool install_inline_hook(uint8_t* entry, void* wrapperFn, void** outTramp
         mprotect(reinterpret_cast<void*>(pageStart), pageEnd - pageStart, PROT_READ | PROT_EXEC);
         return false;
     }
-    memcpy(tramp, entry, kPrologueLen);
-    tramp[kPrologueLen + 0] = 0xFF;
-    tramp[kPrologueLen + 1] = 0x25;
-    memset(tramp + kPrologueLen + 2, 0, 4);
-    *reinterpret_cast<uint64_t*>(tramp + kPrologueLen + 6) =
-        reinterpret_cast<uint64_t>(entry + kPrologueLen);
+    memcpy(tramp, entry, prologueLen);
+    tramp[prologueLen + 0] = 0xFF;
+    tramp[prologueLen + 1] = 0x25;
+    memset(tramp + prologueLen + 2, 0, 4);
+    *reinterpret_cast<uint64_t*>(tramp + prologueLen + 6) =
+        reinterpret_cast<uint64_t>(entry + prologueLen);
 
-    uint8_t patch[kPrologueLen];
+    // 12 字节的 movabs+jmp 足够覆盖 13/18 字节 hook 区域；多余字节用 nop 填。
+    uint8_t patch[32] = {0};
     patch[0] = 0x48;
     patch[1] = 0xB8;
     *reinterpret_cast<uint64_t*>(patch + 2) = reinterpret_cast<uint64_t>(wrapperFn);
     patch[10] = 0xFF;
     patch[11] = 0xE0;
-    patch[12] = 0x90;
-    memcpy(entry, patch, kPrologueLen);
-    __builtin___clear_cache(reinterpret_cast<char*>(entry), reinterpret_cast<char*>(entry + kPrologueLen));
+    memset(patch + 12, 0x90, prologueLen - 12);
+    memcpy(entry, patch, prologueLen);
+    __builtin___clear_cache(reinterpret_cast<char*>(entry), reinterpret_cast<char*>(entry + prologueLen));
     mprotect(reinterpret_cast<void*>(pageStart), pageEnd - pageStart, PROT_READ | PROT_EXEC);
 
     *outTrampoline = tramp;
@@ -669,6 +689,31 @@ static void finalizer_wrapper(void* a1, void* a2) {
     } while (false);
 }
 
+// 根据入口字节判断 parser 布局：4.1.x 13 字节序言；4.2.2+ 11 字节序言 + sub rsp,0x2a0。
+// 静态 revoke 补丁只覆盖前 6 字节，因此尾部仍按原始序言比对。
+static bool detect_parser_layout(uint8_t* entry) {
+    if (!entry) return false;
+    const size_t staticLen = sizeof(kStaticRevoke);
+    bool patched = memcmp(entry, kStaticRevoke, staticLen) == 0;
+    if (memcmp(entry, kParserPrologueV2, kParserPrologueLenV2) == 0 ||
+        (patched && memcmp(entry + staticLen, kParserPrologueV2 + staticLen,
+                           kParserPrologueLenV2 - staticLen) == 0)) {
+        g_parserPrologueLen = kParserPrologueLenV2;
+        g_parserPrologue = kParserPrologueV2;
+        if (!g_offContentFromEnv) g_offContent = 0x118;   // 4.2.2: content 从 0x130 移到 0x118
+        return true;
+    }
+    if (memcmp(entry, kPrologue, kPrologueLen) == 0 ||
+        (patched && memcmp(entry + staticLen, kPrologue + staticLen,
+                           kPrologueLen - staticLen) == 0)) {
+        g_parserPrologueLen = kPrologueLen;
+        g_parserPrologue = kPrologue;
+        if (!g_offContentFromEnv) g_offContent = 0x130;
+        return true;
+    }
+    return false;
+}
+
 // 真正的安装动作（在独立线程里跑，避免在 dyld 通知回调里做 mmap/mprotect/IO）
 static void do_install(void) {
     uint8_t* entry = g_pendingEntry;
@@ -679,7 +724,7 @@ static void do_install(void) {
     //   直接写会 SIGBUS / KERN_PROTECTION_FAILURE（踩过）
     long pageSize = sysconf(_SC_PAGESIZE);
     uintptr_t pageStart = reinterpret_cast<uintptr_t>(entry) & ~(uintptr_t)(pageSize - 1);
-    uintptr_t pageEnd   = (reinterpret_cast<uintptr_t>(entry) + kPrologueLen + pageSize - 1)
+    uintptr_t pageEnd   = (reinterpret_cast<uintptr_t>(entry) + g_parserPrologueLen + pageSize - 1)
                           & ~(uintptr_t)(pageSize - 1);
     if (mprotect(reinterpret_cast<void*>(pageStart), pageEnd - pageStart,
                  PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
@@ -688,14 +733,15 @@ static void do_install(void) {
     }
 
     uint8_t* parserEntry = entry;
-    if (memcmp(parserEntry, kPrologue, kPrologueLen) != 0) {
+    if (!g_parserPrologue) return;
+    if (memcmp(parserEntry, g_parserPrologue, g_parserPrologueLen) != 0) {
         // 兼容「静态 revoke 补丁已打在磁盘上」：前 6 字节被换成 mov eax,1; ret，
         // 后面 7 字节仍是原序言 → 内存里还原前 6 字节即可。
         if (memcmp(parserEntry, kStaticRevoke, sizeof(kStaticRevoke)) == 0 &&
-            memcmp(parserEntry + sizeof(kStaticRevoke), kPrologue + sizeof(kStaticRevoke),
-                   kPrologueLen - sizeof(kStaticRevoke)) == 0) {
+            memcmp(parserEntry + sizeof(kStaticRevoke), g_parserPrologue + sizeof(kStaticRevoke),
+                   g_parserPrologueLen - sizeof(kStaticRevoke)) == 0) {
             logline("检测到静态 revoke 补丁，内存中还原前 6 字节序言");
-            memcpy(parserEntry, kPrologue, sizeof(kStaticRevoke));
+            memcpy(parserEntry, g_parserPrologue, sizeof(kStaticRevoke));
         } else {
             logline("序言不匹配 @ %p (%s)：%02x %02x %02x %02x %02x %02x ... — 版本可能已变，跳过",
                     parserEntry, name, parserEntry[0], parserEntry[1], parserEntry[2],
@@ -710,13 +756,13 @@ static void do_install(void) {
         g_pendingSlide + (g_finalizerVA ? g_finalizerVA : g_hookFinalizerVA));
     void* finTramp = nullptr;
     install_inline_hook(finalizerEntry, (void*)&finalizer_wrapper, &finTramp,
-                        kPrologue, "[finalizer]");
+                        kPrologue, kPrologueLen, "[finalizer]");
     if (finTramp) g_originalFinalizer = reinterpret_cast<FinalizerFn>(finTramp);
 
     // Hook A（parser）
     void* parserTramp = nullptr;
     if (!install_inline_hook(parserEntry, (void*)&wrapper, &parserTramp,
-                             kPrologue, "[parser]")) {
+                             g_parserPrologue, g_parserPrologueLen, "[parser]")) {
         mprotect(reinterpret_cast<void*>(pageStart), pageEnd - pageStart, PROT_READ | PROT_EXEC);
         return;
     }
@@ -727,6 +773,7 @@ static void do_install(void) {
 
 // ---------------------------------------------------------------------------
 // 特征码定位（微信小版本升级时地址漂移，这里运行时自定位，无需改代码）
+//   4.2.2+ 走 kParserSigV2 + find_finalizer_v2；下面保留 4.1.x 旧路径。
 //   parser    : 函数内联了 movabs "session\0" 和 movabs "newmsgid"（相距 <2KB），
 //               从锚点向前回溯 13 字节标准序言即函数入口。
 //   finalizer : 函数入口的栈帧布局唯一（序言13B + sub rsp,0x178 + mov r12,rsp + mov rbx,rdi）。
@@ -774,9 +821,122 @@ static bool verify_finalizer_identity(const uint8_t* text, size_t textLen,
     return true;
 }
 
+// ---- 4.2.2 / 270861 新布局 ----
+// parser：11 字节序言 + sub rsp,0x2a0 + mov r14,rdx / mov r15,rsi / mov rbx,rdi。
+// 用完整 27 字节特征定位，但 hook 只覆盖前 18 字节（序言 + sub rsp），trampoline 整段搬走。
+static const uint8_t kParserSigV2[27] = {
+    0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,   // 11B 序言
+    0x48,0x81,0xec,0xa0,0x02,0x00,0x00,                        // sub rsp,0x2a0
+    0x49,0x89,0xd6,                                            // mov r14,rdx
+    0x49,0x89,0xf7,                                            // mov r15,rsi
+    0x48,0x89,0xfb                                             // mov rbx,rdi
+};
+
+static bool verify_parser_identity_v2(const uint8_t* text, size_t textLen,
+                                      uintptr_t textVMaddr, uintptr_t va) {
+    if (va < textVMaddr) return false;
+    size_t off = (size_t)(va - textVMaddr);
+    if (off + sizeof(kParserSigV2) > textLen) return false;
+    if (memcmp(text + off, kParserSigV2, sizeof(kParserSigV2)) == 0) return true;
+    // 允许磁盘已打静态 revoke 补丁：前 6 字节被替换，尾部仍在。
+    const size_t s = sizeof(kStaticRevoke);
+    return memcmp(text + off, kStaticRevoke, s) == 0 &&
+           memcmp(text + off + s, kParserSigV2 + s, sizeof(kParserSigV2) - s) == 0;
+}
+
+// finalizer：入口 26 字节（序言 + sub rsp,0x148 + mov r14,rsi + mov rbx,rdi）不唯一（37 处），
+// 再校验后面的 rip-relative 指令骨架（通配位移字节），在 270861 上唯一命中 0x50AB2F0。
+static uintptr_t find_finalizer_v2(const uint8_t* text, size_t textLen, uintptr_t textVMaddr) {
+    static const uint8_t head[26] = {
+        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+        0x48,0x81,0xec,0x48,0x01,0x00,0x00,
+        0x49,0x89,0xf6,
+        0x48,0x89,0xfb
+    };
+    static const uint8_t mid[7] = {0x48,0x8b,0x00,0x48,0x89,0x45,0xd0};
+    uintptr_t found = 0;
+    int hits = 0;
+    const uint8_t* p = text;
+    const uint8_t* end = text + textLen;
+    while (p && (size_t)(end - p) >= 47) {
+        const uint8_t* q = (const uint8_t*)memchr(p, head[0], (size_t)(end - p - 47 + 1));
+        if (!q) break;
+        if (memcmp(q, head, sizeof(head)) == 0 &&
+            q[0x1a] == 0x48 && q[0x1b] == 0x8b && q[0x1c] == 0x05 &&
+            memcmp(q + 0x21, mid, sizeof(mid)) == 0 &&
+            q[0x28] == 0x48 && q[0x29] == 0x8d && q[0x2a] == 0x05) {
+            hits++;
+            if (hits > 1) return 0;
+            found = textVMaddr + (uintptr_t)(q - text);
+        }
+        p = q + 1;
+    }
+    return hits == 1 ? found : 0;
+}
+
+static bool verify_finalizer_identity_v2(const uint8_t* text, size_t textLen,
+                                         uintptr_t textVMaddr, uintptr_t va) {
+    if (va < textVMaddr) return false;
+    size_t off = (size_t)(va - textVMaddr);
+    if (off + 47 > textLen) return false;
+    const uint8_t* q = text + off;
+    static const uint8_t head[26] = {
+        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+        0x48,0x81,0xec,0x48,0x01,0x00,0x00,0x49,0x89,0xf6,0x48,0x89,0xfb
+    };
+    static const uint8_t mid[7] = {0x48,0x8b,0x00,0x48,0x89,0x45,0xd0};
+    return memcmp(q, head, sizeof(head)) == 0 &&
+           q[0x1a] == 0x48 && q[0x1b] == 0x8b && q[0x1c] == 0x05 &&
+           memcmp(q + 0x21, mid, sizeof(mid)) == 0 &&
+           q[0x28] == 0x48 && q[0x29] == 0x8d && q[0x2a] == 0x05;
+}
+
+static uintptr_t find_unique_bytes(const uint8_t* text, size_t textLen, uintptr_t textVMaddr,
+                                   const uint8_t* pat, size_t patLen) {
+    if (!text || !pat || patLen == 0 || patLen > textLen) return 0;
+    uintptr_t found = 0;
+    int hits = 0;
+    const uint8_t* p = text;
+    const uint8_t* end = text + textLen;
+    while ((size_t)(end - p) >= patLen) {
+        const uint8_t* q = (const uint8_t*)memchr(p, pat[0], (size_t)(end - p - patLen + 1));
+        if (!q) break;
+        if (memcmp(q, pat, patLen) == 0) {
+            hits++;
+            if (hits > 1) return 0;
+            found = textVMaddr + (uintptr_t)(q - text);
+        }
+        p = q + 1;
+    }
+    return hits == 1 ? found : 0;
+}
+
 
 static bool find_hook_targets(const uint8_t* text, size_t textLen,
                               uintptr_t textVMaddr, HookTargets* out) {
+    // ---- 4.2.2+ / 270861：先试新布局（旧 movabs 特征在新版已消失）----
+    uintptr_t parserV2 = find_unique_bytes(text, textLen, textVMaddr,
+                                           kParserSigV2, sizeof(kParserSigV2));
+    if (!parserV2) {
+        // 磁盘上的 parser 可能已被 config.json 的 revoke 目标改成 mov eax,1; ret，
+        // 内存里前 6 字节同样是静态补丁形态；用替换后的签名再找一次。
+        uint8_t patchedSig[sizeof(kParserSigV2)];
+        memcpy(patchedSig, kParserSigV2, sizeof(patchedSig));
+        memcpy(patchedSig, kStaticRevoke, sizeof(kStaticRevoke));
+        parserV2 = find_unique_bytes(text, textLen, textVMaddr,
+                                     patchedSig, sizeof(patchedSig));
+    }
+    if (parserV2) {
+        uintptr_t finV2 = find_finalizer_v2(text, textLen, textVMaddr);
+        if (finV2) {
+            out->parserVA = parserV2;
+            out->finalizerVA = finV2;
+            out->anchorVA = parserV2;
+            out->backtrack = 0;
+            return true;
+        }
+    }
+
     // ---- parser：movabs rax,"session\0" + 2KB 内 movabs rax,"newmsgid" ----
     //   注意 "session\0" 是完整 9 字节字符串（\0 在 movabs 立即数最高字节），
     //   "newmsgid" 9 字节装不下 → movabs 立即数只有前 8 字节 'newmsgid'（无 \0）
@@ -859,7 +1019,7 @@ static void install_hook_for_image(const struct mach_header* mh, intptr_t slide)
     // 关键：排除 Contents/Frameworks/wechat.dylib 那个 82KB stub
     uintptr_t vmaddr = 0, vmsize = 0;
     if (!text_range_of(mh, &vmaddr, &vmsize)) return;
-    if (g_hookParserVA < vmaddr || g_hookParserVA + kPrologueLen > vmaddr + vmsize) {
+    if (g_hookParserVA < vmaddr || g_hookParserVA + 18 > vmaddr + vmsize) {
         logline("skip %s (__TEXT 0x%lx+0x%lx doesn't cover 0x%lx, stub)",
                 name, (unsigned long)vmaddr, (unsigned long)vmsize, (unsigned long)g_hookParserVA);
         return;
@@ -886,8 +1046,18 @@ static void install_hook_for_image(const struct mach_header* mh, intptr_t slide)
         //   13 字节序言太通用，光靠序言会把 hook 打到别的同序言函数上 → 崩溃。
         logline("sigscan 失败，回退硬编码 VA（parser=0x%lx finalizer=0x%lx），做身份校验",
                 (unsigned long)targets.parserVA, (unsigned long)targets.finalizerVA);
-        if (!verify_parser_identity(textBase, (size_t)vmsize, vmaddr, targets.parserVA) ||
-            !verify_finalizer_identity(textBase, (size_t)vmsize, vmaddr, targets.finalizerVA)) {
+        bool ok = verify_parser_identity(textBase, (size_t)vmsize, vmaddr, targets.parserVA) &&
+                  verify_finalizer_identity(textBase, (size_t)vmsize, vmaddr, targets.finalizerVA);
+        if (!ok) {
+            // 再试 4.2.2+ 的硬编码兜底
+            if (verify_parser_identity_v2(textBase, (size_t)vmsize, vmaddr, kParserVA_270861) &&
+                verify_finalizer_identity_v2(textBase, (size_t)vmsize, vmaddr, kFinalizerVA_270861)) {
+                targets.parserVA = kParserVA_270861;
+                targets.finalizerVA = kFinalizerVA_270861;
+                ok = true;
+            }
+        }
+        if (!ok) {
             logline("硬编码 VA 身份校验不通过 → 放弃安装 hook（微信版本可能已变，"
                     "可用 WXRT_PARSER_VA/WXRT_FINALIZER_VA 手动指定）");
             return;
@@ -895,7 +1065,19 @@ static void install_hook_for_image(const struct mach_header* mh, intptr_t slide)
         logline("硬编码 VA 身份校验通过");
     }
 
-    g_pendingEntry   = reinterpret_cast<uint8_t*>(slide + targets.parserVA);
+    g_hookParserVA = targets.parserVA;
+    g_hookFinalizerVA = targets.finalizerVA;
+    uint8_t* parserEntry = reinterpret_cast<uint8_t*>(slide + targets.parserVA);
+    if (!detect_parser_layout(parserEntry)) {
+        logline("parser 序言无法识别 @ %p：%02x %02x %02x %02x %02x %02x ...，跳过",
+                parserEntry, parserEntry[0], parserEntry[1], parserEntry[2],
+                parserEntry[3], parserEntry[4], parserEntry[5]);
+        return;
+    }
+    logline("layout=%s parserHookLen=%zu contentOff=0x%zx",
+            g_parserPrologue == kParserPrologueV2 ? "4.2.2+" : "4.1.x",
+            g_parserPrologueLen, g_offContent);
+    g_pendingEntry   = parserEntry;
     g_pendingSlide   = slide;
     g_pendingName    = name;
     g_finalizerVA    = targets.finalizerVA;
